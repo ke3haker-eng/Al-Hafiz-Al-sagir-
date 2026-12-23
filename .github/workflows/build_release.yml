@@ -94,6 +94,40 @@ jobs:
           distribution: temurin
           java-version: '17'
 
+      - name: Setup Gradle Cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Configure Google Maven Central Mirror (fix 429)
+        run: |
+          mkdir -p ~/.gradle/init.d
+          cat << 'EOF' > ~/.gradle/init.d/maven-mirror.gradle
+          def rewriteRepo = { ArtifactRepository repo ->
+              if (repo instanceof MavenArtifactRepository) {
+                  def url = repo.url.toString()
+                  if (url.startsWith('https://repo.maven.apache.org/maven2') ||
+                      url.startsWith('https://repo1.maven.org/maven2')) {
+                      repo.url = uri('https://maven-central.storage-download.googleapis.com/maven2/')
+                  }
+              }
+          }
+
+          gradle.settingsEvaluated { settings ->
+              settings.pluginManagement.repositories.all(rewriteRepo)
+              settings.dependencyResolutionManagement.repositories.all(rewriteRepo)
+          }
+
+          allprojects {
+              buildscript {
+                  repositories {
+                      all(rewriteRepo)
+                  }
+              }
+              repositories {
+                  all(rewriteRepo)
+              }
+          }
+          EOF
+
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
