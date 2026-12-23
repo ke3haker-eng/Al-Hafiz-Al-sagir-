@@ -69,7 +69,7 @@ jobs:
 
           echo "version=$RAW_VER" >> "$GITHUB_OUTPUT"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "Version: $RAW_VER \vert{} Release Tag:$TAG"
+          echo "Version: $RAW_VER | Release Tag: $TAG"
 
       - name: Upload prepared Flutter source
         uses: actions/upload-artifact@v4
@@ -129,4 +129,82 @@ jobs:
       - name: Upload Android Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: AlHafez
+          name: AlHafezAlSagheer-Android-${{ needs.prepare_and_version.outputs.tag }}
+          path: dist_android/*
+          retention-days: 90
+
+  build_ios:
+    name: Build iOS (Unsigned IPA)
+    needs: prepare_and_version
+    runs-on: macos-latest
+    steps:
+      - name: Download prepared Flutter source
+        uses: actions/download-artifact@v4
+        with:
+          name: prepared-flutter-source
+          path: app_src
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Generate iOS scaffolding & build unsigned IPA
+        working-directory: app_src
+        run: |
+          if [ ! -d "ios" ]; then
+            flutter create --platforms=ios --org org.alkitab.hafez --project-name al_hafez_al_sagheer .
+          fi
+          if [ -f "ios/Runner/Info.plist" ]; then
+            /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName الحافظ الصغير" ios/Runner/Info.plist || \
+            /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string الحافظ الصغير" ios/Runner/Info.plist
+          fi
+          flutter pub get
+          flutter build ios --release --no-codesign
+          mkdir -p ../dist_ios/Payload
+          VER="${{ needs.prepare_and_version.outputs.tag }}"
+          cp -r build/ios/iphoneos/Runner.app ../dist_ios/Payload/Runner.app
+          cd ../dist_ios
+          zip -r "AlHafezAlSagheer-${VER}-unsigned.ipa" Payload
+          rm -rf Payload
+
+      - name: Upload iOS Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AlHafezAlSagheer-iOS-${{ needs.prepare_and_version.outputs.tag }}
+          path: dist_ios/*.ipa
+          retention-days: 90
+
+  publish_release:
+    name: Publish GitHub Release
+    needs: [ prepare_and_version, build_android, build_ios ]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download built Android & iOS artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: AlHafezAlSagheer-*
+          path: release_assets
+          merge-multiple: true
+
+      - name: List release files
+        run: ls -lh release_assets
+
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare_and_version.outputs.tag }}
+          name: "برنامج الحافظ الصغير ${{ needs.prepare_and_version.outputs.tag }}"
+          body: |
+            ## برنامج الحافظ الصغير — الإصدار `${{ needs.prepare_and_version.outputs.tag }}`
+            تم البناء والنشر تلقائياً من الملف المضغوط المرفوع إلى المستودع.
+
+            ### الملفات الجاهزة للتحميل:
+            - `*-universal.apk`: نسخة أندرويد شاملة للتثبيت المباشر على جميع الهواتف.
+            - `*-arm64-v8a.apk`: نسخة أندرويد أخف حجماً للأجهزة الحديثة.
+            - `*.aab`: حزمة متجر **Google Play**.
+            - `*-unsigned.ipa`: نسخة **iOS (آيفون)** غير موقعة (تُوقّع عبر AltStore أو Sideloadly أو Xcode).
+          draft: false
+          prerelease: false
+          files: release_assets/*
