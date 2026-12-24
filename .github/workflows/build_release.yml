@@ -138,6 +138,7 @@ jobs:
             flutter create . --platforms=android
           fi
           flutter pub get
+          sed -i 's/ios: true/ios: false/' pubspec.yaml
           dart run flutter_launcher_icons
           flutter build apk --release
           flutter build appbundle --release
@@ -199,6 +200,7 @@ jobs:
             flutter create . --platforms=ios
           fi
           flutter pub get
+          sed -i 's/android: true/android: false/' pubspec.yaml
           dart run flutter_launcher_icons
           flutter build ios --release --no-codesign
           mkdir -p Payload
