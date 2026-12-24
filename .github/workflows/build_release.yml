@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       version_tag:
-        description: 'رقم الإصدار يدوياً (اختياري، مثال: v1.0.1)'
+        description: 'رقم الإصدار يدوياً (اختياري، مثال: v1.3.0)'
         required: false
         default: ''
 
@@ -52,193 +52,177 @@ jobs:
           fi
 
           if [ ! -f "_project_src/pubspec.yaml" ]; then
-            echo "::error::لم يتم العثور على pubspec.yaml في المستودع أو داخل الملف المضغوط."
+            echo "::error::لم يتم العثور على pubspec.yaml في المستودع أو داخل الملف المضغوط"
             exit 1
           fi
 
-          RAW_VER=$(grep '^version:' _project_src/pubspec.yaml | head -n1 | awk '{print $2}' | tr -d '\r')
-          if [ -n "${{ github.event.inputs.version_tag }}" ]; then
-            TAG="${{ github.event.inputs.version_tag }}"
+          RAW_VER=$(grep -E '^version:' _project_src/pubspec.yaml | head -n1 | awk '{print $2}' | cut -d'+' -f1 | tr -d '\r')
+          if [ -z "$RAW_VER" ]; then
+            RAW_VER="1.0.0"
+          fi
+
+          INPUT_TAG="${{ github.event.inputs.version_tag }}"
+          if [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
           elif [[ "${{ github.ref }}" == refs/tags/* ]]; then
-            TAG="${{ github.ref_name }}"
+            TAG="${GITHUB_REF#refs/tags/}"
           else
-            TAG="v${RAW_VER%%+*}"
+            TAG="v${RAW_VER}"
           fi
 
           echo "version=$RAW_VER" >> "$GITHUB_OUTPUT"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "Version: $RAW_VER | Release Tag: $TAG"
+          echo "Prepared version=$RAW_VER | tag=$TAG"
 
-      - name: Upload prepared Flutter source
+      - name: Upload prepared source artifact
         uses: actions/upload-artifact@v4
         with:
-          name: prepared-flutter-source
+          name: prepared-flutter-src
           path: _project_src
-          include-hidden-files: false
-          retention-days: 3
+          retention-days: 1
 
   build_android:
     name: Build Android (APK + AAB)
     needs: prepare_and_version
     runs-on: ubuntu-latest
     steps:
-      - name: Download prepared Flutter source
+      - name: Download prepared source
         uses: actions/download-artifact@v4
         with:
-          name: prepared-flutter-source
+          name: prepared-flutter-src
           path: app_src
 
-      - name: Setup Java 17
+      - name: Set up Java 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: Setup Gradle Cache
-        uses: gradle/actions/setup-gradle@v4
-
-      - name: Configure Google Maven Central Mirror (fix 429)
-        run: |
-          mkdir -p ~/.gradle/init.d
-          cat << 'EOF' > ~/.gradle/init.d/maven-mirror.gradle
-          def rewriteRepo = { ArtifactRepository repo ->
-              if (repo instanceof MavenArtifactRepository) {
-                  def url = repo.url.toString()
-                  if (url.startsWith('https://repo.maven.apache.org/maven2') ||
-                      url.startsWith('https://repo1.maven.org/maven2')) {
-                      repo.url = uri('https://maven-central.storage-download.googleapis.com/maven2/')
-                  }
-              }
-          }
-
-          gradle.settingsEvaluated { settings ->
-              settings.pluginManagement.repositories.all(rewriteRepo)
-              settings.dependencyResolutionManagement.repositories.all(rewriteRepo)
-          }
-
-          allprojects {
-              buildscript {
-                  repositories {
-                      all(rewriteRepo)
-                  }
-              }
-              repositories {
-                  all(rewriteRepo)
-              }
-          }
-          EOF
-
-      - name: Setup Flutter
+      - name: Set up Flutter
         uses: subosito/flutter-action@v2
         with:
           channel: stable
           cache: true
 
-      - name: Generate Android scaffolding & build APK/AAB
+      - name: Setup Gradle cache & Google Maven Central Mirror (Fix 429)
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Configure Gradle mirror init script
+        run: |
+          mkdir -p "$HOME/.gradle/init.d"
+          cat << 'EOF' > "$HOME/.gradle/init.d/maven-mirror.gradle"
+          def applyMirror = { handler ->
+            handler.all { repo ->
+              if (repo instanceof MavenArtifactRepository) {
+                def url = repo.url.toString()
+                if (url.contains('repo.maven.apache.org/maven2') || url.contains('repo1.maven.org/maven2')) {
+                  repo.setUrl('https://maven-central.storage-download.googleapis.com/maven2/')
+                }
+              }
+            }
+          }
+          gradle.allprojects {
+            buildscript { applyMirror(repositories) }
+            applyMirror(repositories)
+          }
+          gradle.settingsEvaluated { settings ->
+            applyMirror(settings.pluginManagement.repositories)
+            applyMirror(settings.dependencyResolutionManagement.repositories)
+          }
+          EOF
+
+      - name: Bootstrap Android platform & build APK + AAB
         working-directory: app_src
         run: |
           if [ ! -d "android" ]; then
-            flutter create --platforms=android --org org.alkitab.hafez --project-name al_hafez_al_sagheer .
-          fi
-          rm -f test/widget_test.dart
-          if [ -f "android/app/src/main/AndroidManifest.xml" ]; then
-            sed -i 's/android:label="[^"]*"/android:label="الحافظ الصغير"/g' android/app/src/main/AndroidManifest.xml
+            flutter create . --platforms=android
           fi
           flutter pub get
-          flutter analyze --no-fatal-infos --no-fatal-warnings || true
           flutter build apk --release
-          flutter build apk --release --split-per-abi
           flutter build appbundle --release
 
-      - name: Prepare named Android files
-        run: |
-          mkdir -p dist_android
-          VER="${{ needs.prepare_and_version.outputs.tag }}"
-          cp app_src/build/app/outputs/flutter-apk/app-release.apk "dist_android/AlHafezAlSagheer-${VER}-universal.apk"
-          cp app_src/build/app/outputs/flutter-apk/app-arm64-v8a-release.apk "dist_android/AlHafezAlSagheer-${VER}-arm64-v8a.apk" || true
-          cp app_src/build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk "dist_android/AlHafezAlSagheer-${VER}-armeabi-v7a.apk" || true
-          cp app_src/build/app/outputs/bundle/release/app-release.aab "dist_android/AlHafezAlSagheer-${VER}.aab"
-
-      - name: Upload Android Artifacts
+      - name: Upload Android artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: AlHafezAlSagheer-Android-${{ needs.prepare_and_version.outputs.tag }}
-          path: dist_android/*
-          retention-days: 90
+          name: android-release-files
+          path: |
+            app_src/build/app/outputs/flutter-apk/app-release.apk
+            app_src/build/app/outputs/bundle/release/app-release.aab
+
+  publish_android_release:
+    name: Publish Android Release Immediately
+    needs: [ prepare_and_version, build_android ]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Android release files
+        uses: actions/download-artifact@v4
+        with:
+          name: android-release-files
+          path: dist
+
+      - name: Publish APK & AAB to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare_and_version.outputs.tag }}
+          name: "الحافظ الصغير ${{ needs.prepare_and_version.outputs.tag }}"
+          draft: false
+          prerelease: false
+          make_latest: true
+          generate_release_notes: true
+          files: |
+            dist/**/app-release.apk
+            dist/**/app-release.aab
 
   build_ios:
     name: Build iOS (Unsigned IPA)
     needs: prepare_and_version
     runs-on: macos-latest
+    continue-on-error: true
     steps:
-      - name: Download prepared Flutter source
+      - name: Download prepared source
         uses: actions/download-artifact@v4
         with:
-          name: prepared-flutter-source
+          name: prepared-flutter-src
           path: app_src
 
-      - name: Setup Flutter
+      - name: Set up Flutter
         uses: subosito/flutter-action@v2
         with:
           channel: stable
           cache: true
 
-      - name: Generate iOS scaffolding & build unsigned IPA
+      - name: Bootstrap iOS platform & build unsigned IPA
         working-directory: app_src
         run: |
           if [ ! -d "ios" ]; then
-            flutter create --platforms=ios --org org.alkitab.hafez --project-name al_hafez_al_sagheer .
-          fi
-          rm -f test/widget_test.dart
-          if [ -f "ios/Runner/Info.plist" ]; then
-            /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName الحافظ الصغير" ios/Runner/Info.plist || \
-            /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string الحافظ الصغير" ios/Runner/Info.plist
+            flutter create . --platforms=ios
           fi
           flutter pub get
           flutter build ios --release --no-codesign
-          mkdir -p ../dist_ios/Payload
-          VER="${{ needs.prepare_and_version.outputs.tag }}"
-          cp -r build/ios/iphoneos/Runner.app ../dist_ios/Payload/Runner.app
-          cd ../dist_ios
-          zip -r "AlHafezAlSagheer-${VER}-unsigned.ipa" Payload
-          rm -rf Payload
+          mkdir -p Payload
+          cp -r build/ios/iphoneos/Runner.app Payload/
+          zip -r -q app-release-unsigned.ipa Payload
 
-      - name: Upload iOS Artifact
+      - name: Upload iOS artifact
         uses: actions/upload-artifact@v4
         with:
-          name: AlHafezAlSagheer-iOS-${{ needs.prepare_and_version.outputs.tag }}
-          path: dist_ios/*.ipa
-          retention-days: 90
+          name: ios-unsigned-ipa
+          path: app_src/app-release-unsigned.ipa
 
-  publish_release:
-    name: Publish GitHub Release
-    needs: [ prepare_and_version, build_android, build_ios ]
+  attach_ios_release:
+    name: Attach iOS IPA to Release (When Ready)
+    needs: [ prepare_and_version, publish_android_release, build_ios ]
+    if: success('build_ios')
     runs-on: ubuntu-latest
     steps:
-      - name: Download built Android & iOS artifacts
+      - name: Download iOS artifact
         uses: actions/download-artifact@v4
         with:
-          pattern: AlHafezAlSagheer-*
-          path: release_assets
-          merge-multiple: true
+          name: ios-unsigned-ipa
+          path: dist_ios
 
-      - name: List release files
-        run: ls -lh release_assets
-
-      - name: Create or update GitHub Release
+      - name: Attach IPA to existing Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.prepare_and_version.outputs.tag }}
-          name: "برنامج الحافظ الصغير ${{ needs.prepare_and_version.outputs.tag }}"
-          body: |
-            ## برنامج الحافظ الصغير — الإصدار `${{ needs.prepare_and_version.outputs.tag }}`
-            تم البناء والنشر تلقائياً من الملف المضغوط المرفوع إلى المستودع.
-
-            ### الملفات الجاهزة للتحميل:
-            - `*-universal.apk`: نسخة أندرويد شاملة للتثبيت المباشر على جميع الهواتف.
-            - `*-arm64-v8a.apk`: نسخة أندرويد أخف حجماً للأجهزة الحديثة.
-            - `*.aab`: حزمة متجر **Google Play**.
-            - `*-unsigned.ipa`: نسخة **iOS (آيفون)** غير موقعة (تُوقّع عبر AltStore أو Sideloadly أو Xcode).
-          draft: false
-          prerelease: false
-          files: release_assets/*
+          files: dist_ios/**/app-release-unsigned.ipa
